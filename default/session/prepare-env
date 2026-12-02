@@ -1,0 +1,207 @@
+#!/bin/bash
+# Prepares the Omarchy Hyprland session environment and imports it into the
+# systemd user manager without spawning uwsm's Python runtime.
+
+set -o pipefail
+
+# Snapshot our inherited environment and the systemd user manager's current
+# environment so profile-only or login-shell exports missing from the manager
+# are still imported, while unchanged manager baseline vars are left alone.
+declare -A before=() mgr_before=() mgr_quoted=() after=()
+while IFS= read -r -d '' entry; do
+  before[${entry%%=*}]=${entry#*=}
+done < <(env -0)
+
+if mgr_out=$(systemctl --user show-environment 2>/dev/null) && [[ -n $mgr_out ]]; then
+  while IFS= read -r line; do
+    [[ $line == *=* ]] || continue
+    key=${line%%=*}
+    val=${line#*=}
+    if [[ $val == "\$'"* ]]; then
+      mgr_before[$key]=1
+      mgr_quoted[$key]=1
+    else
+      mgr_before[$key]=$val
+    fi
+  done <<<"$mgr_out"
+fi
+
+# Source login profiles and uwsm env files in a single POSIX sh subshell
+# (without -u, matching uwsm) and write env -0 to a temp file with a trailing
+# sentinel so any early exit or failure aborts before mutating systemd.
+env_dump=$(mktemp)
+trap 'rm -f "$env_dump"' EXIT
+
+/bin/sh -c '
+  [ -f /etc/profile ] && . /etc/profile >&2
+  [ -f "$HOME/.profile" ] && . "$HOME/.profile" >&2
+  export PATH
+
+  export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}"
+  export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+  export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  export XDG_CURRENT_DESKTOP=Hyprland
+  export XDG_SESSION_DESKTOP=Hyprland
+  export XDG_SESSION_TYPE=wayland
+  export XDG_BACKEND=wayland
+  export UWSM_WAIT_VARNAMES="WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE"
+
+  source_uwsm_file() {
+    case ${1##*/} in
+      .* | *.bak | *~ | *.disabled | *.example | *.sample | *.broken) return 0 ;;
+    esac
+    [ -f "$1" ] && [ -r "$1" ] || return 0
+    if ! sh -n "$1" 2>/dev/null; then
+      echo "prepare-env: skipping $1 (syntax error)" >&2
+      return 0
+    fi
+    . "$1" >&2 || echo "prepare-env: $1 exited $?" >&2
+  }
+
+  source_uwsm_dir() {
+    [ -d "$1" ] || return 0
+    source_uwsm_file "$1/env"
+    if [ -d "$1/env.d" ]; then
+      for __omarchy_f in "$1"/env.d/*; do
+        source_uwsm_file "$__omarchy_f"
+      done
+    fi
+    source_uwsm_file "$1/env-hyprland"
+    if [ -d "$1/env-hyprland.d" ]; then
+      for __omarchy_f in "$1"/env-hyprland.d/*; do
+        source_uwsm_file "$__omarchy_f"
+      done
+    fi
+  }
+
+  source_reversed_xdg() {
+    __omarchy_rest=$1
+    while [ -n "$__omarchy_rest" ]; do
+      case $__omarchy_rest in
+        *:*)
+          __omarchy_dir=${__omarchy_rest##*:}
+          __omarchy_rest=${__omarchy_rest%:*}
+          ;;
+        *)
+          __omarchy_dir=$__omarchy_rest
+          __omarchy_rest=""
+          ;;
+      esac
+      [ -n "$__omarchy_dir" ] && source_uwsm_dir "$__omarchy_dir/uwsm"
+    done
+  }
+
+  source_reversed_xdg "$XDG_DATA_DIRS"
+  source_reversed_xdg "$XDG_CONFIG_DIRS"
+  source_uwsm_dir "$XDG_CONFIG_HOME/uwsm"
+
+  export __OMARCHY_ENV_DUMP_OK__=1
+  exec env -0
+' >"$env_dump"
+dump_status=$?
+
+if (( dump_status != 0 )) || [[ ! -s $env_dump ]]; then
+  echo "prepare-env: environment loader failed ($dump_status)" >&2
+  exit 1
+fi
+
+while IFS= read -r -d '' entry; do
+  after[${entry%%=*}]=${entry#*=}
+done <"$env_dump"
+
+if [[ ${after[__OMARCHY_ENV_DUMP_OK__]:-} != "1" ]]; then
+  echo "prepare-env: environment loader exited early" >&2
+  exit 1
+fi
+unset 'after[__OMARCHY_ENV_DUMP_OK__]'
+
+is_skipped_var() {
+  case $1 in
+    PWD | OLDPWD | SHLVL | _ | TERM | COLORTERM | TERM_SESSION_TYPE | SHELL | \
+      OMARCHY_SESSION_LOGGED | LS_COLORS | INVOCATION_ID | NOTIFY_SOCKET | \
+      MANAGERPIDFDID | MOTD_SHOWN | MAIL | SSH_CONNECTION | SSH_CLIENT | SSH_TTY | \
+      XDG_SEAT | XDG_SESSION_ID | XDG_VTNR | XDG_SESSION_CLASS)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+declare -a to_set=() to_unset=() imported_names=()
+declare -A unset_seen=()
+add_unset() {
+  local name=$1
+  [[ -n $name && ! -v unset_seen[$name] ]] || return 0
+  unset_seen[$name]=1
+  to_unset+=("$name")
+}
+
+has_mgr_baseline=0
+(( ${#mgr_before[@]} > 0 )) && has_mgr_baseline=1
+
+for var in "${!after[@]}"; do
+  is_skipped_var "$var" && continue
+  case $var in
+    XDG_CURRENT_DESKTOP | XDG_SESSION_DESKTOP | XDG_SESSION_TYPE | XDG_BACKEND | UWSM_WAIT_VARNAMES) continue ;;
+  esac
+  should_set=0
+  is_new=0
+  if (( has_mgr_baseline )); then
+    if [[ ! -v mgr_before[$var] ]]; then
+      should_set=1
+      is_new=1
+    elif [[ -v mgr_quoted[$var] ]]; then
+      [[ ! -v before[$var] || ${before[$var]} != "${after[$var]}" ]] && should_set=1
+    elif [[ ${mgr_before[$var]} != "${after[$var]}" ]]; then
+      should_set=1
+    fi
+  else
+    if [[ ! -v before[$var] || ${before[$var]} != "${after[$var]}" ]]; then
+      should_set=1
+      [[ ! -v before[$var] ]] && is_new=1
+    fi
+  fi
+  if (( should_set )); then
+    to_set+=("$var=${after[$var]}")
+    if (( is_new )); then
+      case $var in
+        PATH | LANG | SSH_AGENT_LAUNCHER | SSH_AUTH_SOCK | SSH_AGENT_PID) ;;
+        *) imported_names+=("$var") ;;
+      esac
+    fi
+  fi
+done
+
+for var in XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE XDG_BACKEND UWSM_WAIT_VARNAMES; do
+  if [[ -v after[$var] ]]; then
+    to_set+=("$var=${after[$var]}")
+  fi
+done
+
+for var in "${!before[@]}"; do
+  is_skipped_var "$var" && continue
+  [[ -v after[$var] ]] || add_unset "$var"
+done
+if [[ -n ${XDG_RUNTIME_DIR:-} && -r $XDG_RUNTIME_DIR/uwsm/env_imported ]]; then
+  while IFS= read -r prev_var; do
+    [[ -n $prev_var && ! -v after[$prev_var] ]] && add_unset "$prev_var"
+  done <"$XDG_RUNTIME_DIR/uwsm/env_imported"
+fi
+[[ -v after[AQ_SPLASH_ADOPT] ]] || add_unset AQ_SPLASH_ADOPT
+
+if (( ${#to_set[@]} > 0 )); then
+  systemctl --user set-environment "${to_set[@]}" || exit $?
+fi
+if (( ${#to_unset[@]} > 0 )); then
+  systemctl --user unset-environment "${to_unset[@]}" 2>/dev/null || true
+fi
+
+if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+  mkdir -p "$XDG_RUNTIME_DIR/uwsm"
+  if (( ${#imported_names[@]} > 0 )); then
+    printf '%s\n' "${imported_names[@]}" >"$XDG_RUNTIME_DIR/uwsm/env_imported"
+  else
+    rm -f "$XDG_RUNTIME_DIR/uwsm/env_imported"
+  fi
+  touch "$XDG_RUNTIME_DIR/uwsm/env_prepared"
+fi

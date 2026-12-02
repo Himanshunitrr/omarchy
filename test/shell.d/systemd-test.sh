@@ -242,3 +242,141 @@ PATH="$mock_bin:$PATH" OMARCHY_SOUNDWIRE_DEVICES_PATH="$sdw_dir" OMARCHY_SOUNDWI
 sleeps=$(wc -l <"$sleep_log")
 (( sleeps == 3 )) || fail "attached peripheral without a device number times out cleanly" "sleeps=$sleeps"
 pass "attached peripheral without a device number times out cleanly"
+
+# default/session/prepare-env: uwsm precedence, safe sourcing without set -u,
+# syntax/backup filtering, unset propagation, and no login-shell var leakage.
+prep_data="$tmpdir/prep-data"
+prep_cfg="$tmpdir/prep-cfg"
+prep_home="$tmpdir/prep-home"
+prep_rt="$tmpdir/prep-rt"
+prep_sc_log="$tmpdir/prep-systemctl.log"
+mkdir -p "$prep_data/uwsm/env.d" "$prep_cfg/uwsm/env-hyprland.d" "$prep_home/uwsm" "$prep_rt"
+
+cat >"$prep_data/uwsm/env" <<'SH'
+export ORDER=data-env
+export UNSET_REF="prefix:${DEFINITELY_UNSET_VAR}"
+export TO_DROP=keep
+SH
+cat >"$prep_data/uwsm/env.d/10-test" <<'SH'
+export ORDER="${ORDER}:data-envd"
+SH
+cat >"$prep_data/uwsm/env.d/20-skip.bak" <<'SH'
+export LEAKED_BAK=1
+SH
+cat >"$prep_data/uwsm/env.d/30-broken" <<'SH'
+if then fi (
+SH
+cat >"$prep_cfg/uwsm/env-hyprland" <<'SH'
+export ORDER="${ORDER}:cfg-hypr"
+SH
+cat >"$prep_cfg/uwsm/env-hyprland.d/10-final" <<'SH'
+export ORDER="${ORDER}:cfg-hyprd"
+unset PREEXISTING_VAR
+SH
+cat >"$prep_home/.profile" <<'SH'
+export PROFILE_VAR=from-profile
+export XDG_DATA_DIRS="${XDG_DATA_DIRS}:/tmp/omarchy-profile-share"
+SH
+cat >"$prep_home/uwsm/env" <<'SH'
+echo "loading user env"
+export USER_VAR=from-home
+export PATH="$PATH:/tmp/omarchy-test-bin"
+SH
+
+prep_bin="$tmpdir/prep-bin"
+mkdir -p "$prep_bin"
+cat >"$prep_bin/systemctl" <<'SH'
+#!/bin/bash
+if [[ $1 == "--user" && $2 == "show-environment" ]]; then
+  printf 'HOME=%s\nPATH=%s\nLANG=en_US.UTF-8\n' "$HOME" "$PATH"
+  exit 0
+fi
+if [[ $1 == "--user" && $2 == "unset-environment" ]]; then
+  declare -A seen=()
+  for name in "${@:3}"; do
+    if [[ -v seen[$name] ]]; then
+      echo "Failed to set environment: Invalid environment variable names or assignments" >&2
+      exit 1
+    fi
+    seen[$name]=1
+  done
+fi
+printf '%s\n' "$*" >>"$PREP_SC_LOG"
+SH
+chmod +x "$prep_bin/systemctl"
+
+: >"$prep_sc_log"
+PATH="$prep_bin:$PATH" \
+  HOME="$prep_home" \
+  PREP_SC_LOG="$prep_sc_log" \
+  XDG_DATA_DIRS="$prep_data" \
+  XDG_CONFIG_DIRS="$prep_cfg" \
+  XDG_CONFIG_HOME="$prep_home" \
+  XDG_RUNTIME_DIR="$prep_rt" \
+  PREEXISTING_VAR="old" \
+  INHERITED_PROFILE_VAR="from-login-shell" \
+  TERM="xterm-256color" \
+  OMARCHY_SESSION_LOGGED="1" \
+  "$ROOT/default/session/prepare-env" 2>/dev/null
+
+grep -Fq "ORDER=data-env:data-envd:cfg-hypr:cfg-hyprd" "$prep_sc_log" ||
+  fail "prepare-env sources uwsm directories and files in uwsm order" "$(<"$prep_sc_log")"
+grep -Fq "UNSET_REF=prefix:" "$prep_sc_log" ||
+  fail "prepare-env expands unset variables without failing under set -u" "$(<"$prep_sc_log")"
+grep -Fq "PROFILE_VAR=from-profile" "$prep_sc_log" && grep -Fq "/tmp/omarchy-profile-share" "$prep_sc_log" ||
+  fail "prepare-env sources ~/.profile exports including XDG_DATA_DIRS" "$(<"$prep_sc_log")"
+grep -Fq "INHERITED_PROFILE_VAR=from-login-shell" "$prep_sc_log" ||
+  fail "prepare-env imports inherited vars missing from the systemd user manager" "$(<"$prep_sc_log")"
+grep -Fq "USER_VAR=from-home" "$prep_sc_log" ||
+  fail "prepare-env imports user uwsm env overrides" "$(<"$prep_sc_log")"
+! grep -Fq "loading user env" "$prep_sc_log" ||
+  fail "prepare-env keeps stdout from sourced env files out of set-environment" "$(<"$prep_sc_log")"
+! grep -Fq "LEAKED_BAK=" "$prep_sc_log" ||
+  fail "prepare-env skips backup env files" "$(<"$prep_sc_log")"
+! grep -Fq "TERM=" "$prep_sc_log" && ! grep -Fq "OMARCHY_SESSION_LOGGED=" "$prep_sc_log" ||
+  fail "prepare-env does not leak login-shell variables" "$(<"$prep_sc_log")"
+grep -Fq "unset-environment" "$prep_sc_log" && grep -Fq "PREEXISTING_VAR" "$prep_sc_log" ||
+  fail "prepare-env propagates unset variables to systemd" "$(<"$prep_sc_log")"
+[[ -e $prep_rt/uwsm/env_prepared ]] ||
+  fail "prepare-env marks runtime env_prepared"
+[[ -e $prep_rt/uwsm/env_imported ]] ||
+  fail "prepare-env records imported variable names for logout cleanup"
+
+# Logout cleanup unsets user-imported variables as well as Wayland session vars,
+# passes unique names (systemd rejects duplicates), and preserves PATH.
+: >"$prep_sc_log"
+PATH="$prep_bin:$PATH" PREP_SC_LOG="$prep_sc_log" XDG_RUNTIME_DIR="$prep_rt" \
+  "$ROOT/default/session/cleanup-env"
+grep -Fq "unset-environment" "$prep_sc_log" && grep -Fq "USER_VAR" "$prep_sc_log" && grep -Fq "WAYLAND_DISPLAY" "$prep_sc_log" ||
+  fail "cleanup-env unsets user-imported and Wayland session variables" "$(<"$prep_sc_log")"
+! grep -Eq '(^| )PATH( |$)' "$prep_sc_log" ||
+  fail "cleanup-env preserves PATH" "$(<"$prep_sc_log")"
+[[ ! -e $prep_rt/uwsm/env_prepared && ! -e $prep_rt/uwsm/env_imported ]] ||
+  fail "cleanup-env removes runtime marker files"
+
+# A syntax-valid env fragment that exits the sourcing shell early must abort
+# before mutating the systemd user environment or marking env_prepared.
+printf 'exit 0\n' >"$prep_home/uwsm/env-hyprland"
+: >"$prep_sc_log"
+if PATH="$prep_bin:$PATH" HOME="$prep_home" PREP_SC_LOG="$prep_sc_log" \
+  XDG_DATA_DIRS="$prep_data" XDG_CONFIG_DIRS="$prep_cfg" XDG_CONFIG_HOME="$prep_home" XDG_RUNTIME_DIR="$prep_rt" \
+  "$ROOT/default/session/prepare-env" 2>/dev/null; then
+  fail "prepare-env fails when a sourced env file exits early"
+fi
+[[ ! -s $prep_sc_log && ! -e $prep_rt/uwsm/env_prepared ]] ||
+  fail "prepare-env leaves systemd environment and env_prepared untouched after early exit" "$(<"$prep_sc_log")"
+rm -f "$prep_home/uwsm/env-hyprland"
+
+rm -f "$prep_rt/uwsm/env_prepared"
+cat >"$prep_bin/systemctl" <<'SH'
+#!/bin/bash
+[[ $1 == "--user" && $2 == "set-environment" ]] && exit 1
+exit 0
+SH
+chmod +x "$prep_bin/systemctl"
+if PATH="$prep_bin:$PATH" XDG_DATA_DIRS="$prep_data" XDG_CONFIG_DIRS="$prep_cfg" XDG_CONFIG_HOME="$prep_home" XDG_RUNTIME_DIR="$prep_rt" "$ROOT/default/session/prepare-env" 2>/dev/null; then
+  fail "prepare-env fails when systemctl set-environment fails"
+fi
+[[ ! -e $prep_rt/uwsm/env_prepared ]] ||
+  fail "prepare-env does not mark env_prepared after set-environment failure"
+pass "prepare-env matches uwsm precedence, filters bad files, and propagates unsets"
